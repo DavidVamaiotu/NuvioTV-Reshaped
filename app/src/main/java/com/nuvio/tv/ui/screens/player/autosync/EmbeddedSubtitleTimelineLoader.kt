@@ -2211,4 +2211,6 @@ internal data class IndexedEmbeddedTimeline(
     val loadMs: Long,
     val skipLiveFallbackWait: Boolean = false,
     val noSubtitleTracks: Boolean = false,
-)
+) {
+    val references = AutomaticSubtitleSync.IndexedReferenceCache(this)
+}

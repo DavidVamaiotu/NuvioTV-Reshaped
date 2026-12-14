@@ -15,7 +15,9 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -114,7 +116,109 @@ internal object AutomaticSubtitleSync {
             ): Boolean = size > MAX_RESOLVED_CACHE_ENTRIES
         }
 
-    internal suspend fun warmIndexedReferences(indexedTimeline: IndexedEmbeddedTimeline) {}
+    // Each cached index owns its preparation. A cancelled prefetch releases the mutex
+    // without publishing an incomplete result, so playback can retry.
+    internal class IndexedReferenceCache(private val timeline: IndexedEmbeddedTimeline) {
+        private val mutex = Mutex()
+        private var prepared: PreparedReferences? = null
+
+        suspend fun get(): PreparedReferences = mutex.withLock {
+            prepared ?: withContext(autoSyncDispatcher) {
+                val selection = selectIndexedReferences(timeline)
+                prepareReferences(selection.primary, selection.forcedFallback).also { result ->
+                    // The consistency check only prepares activity for three or more tracks.
+                    result.primary.forEach {
+                        currentCoroutineContext().ensureActive()
+                        preparedReferenceActivity(it, result.activities)
+                    }
+                }
+            }.also { prepared = it }
+        }
+    }
+
+    internal data class PreparedReferences(
+        val primary: List<ReferenceTrack>,
+        val forcedFallback: List<ReferenceTrack>,
+        val activities: MutableMap<String, AutoSyncTimelineRetimer.PreparedActivity?>,
+    )
+
+    internal suspend fun warmIndexedReferences(indexedTimeline: IndexedEmbeddedTimeline) {
+        if (indexedTimeline.tracks.isEmpty()) return
+        try {
+            indexedTimeline.references.get()
+        } catch (cancel: CancellationException) {
+            throw cancel
+        } catch (_: Exception) {
+            // Prefetch is optional. Leave the cache empty for the normal playback error path.
+        }
+    }
+
+    private fun selectIndexedReferences(indexedTimeline: IndexedEmbeddedTimeline): ReferenceSelection {
+        val profiles = indexedTimeline.tracks.map(::buildReferenceProfile)
+        fun toTracks(list: List<ReferenceProfile>): List<ReferenceTrack> =
+            orderReferenceProfiles(list).map { it.track.copy(cues = it.track.cues.toList()) }
+
+        val preferred = profiles.filter {
+            it.fullDialogue && it.cueCount >= MIN_FULL_DIALOGUE_CUES && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
+        }
+        val lowDensity = profiles.filter {
+            it.lowDensityDialogueCandidate && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
+        }
+        val sparse = profiles.filter {
+            (it.forcedCandidate || it.unflaggedSparseCandidate) && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
+        }.distinctBy { it.track.key }
+
+        return when {
+            preferred.isNotEmpty() -> ReferenceSelection(toTracks(preferred), toTracks(sparse))
+            lowDensity.isNotEmpty() -> {
+                val keys = lowDensity.mapTo(hashSetOf()) { it.track.key }
+                ReferenceSelection(toTracks(lowDensity), toTracks(sparse.filterNot { it.track.key in keys }))
+            }
+            else -> ReferenceSelection(toTracks(sparse))
+        }
+    }
+
+    private suspend fun prepareReferences(
+        primary: List<ReferenceTrack>,
+        forcedFallback: List<ReferenceTrack>,
+    ): PreparedReferences {
+        var referenceTracks = primary
+        var forcedFallbackTracks = forcedFallback
+        // Collapse exact timing copies once, before preparing bitsets or
+        // scanning offsets for each external subtitle.
+        if (referenceTracks.size > 1 || forcedFallbackTracks.size > 1) {
+            val unique = withContext(autoSyncDispatcher) {
+                distinctReferenceTracks(referenceTracks) to distinctReferenceTracks(forcedFallbackTracks)
+            }
+            referenceTracks = unique.first
+            forcedFallbackTracks = unique.second
+        }
+
+        val referenceActivityCache =
+            mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
+
+        if (referenceTracks.size >= 3) {
+            val consistencyContext = currentCoroutineContext()
+            val outliers = withContext(autoSyncDispatcher) {
+                AutoSyncReferenceConsistency.findOutliers(
+                    references = referenceTracks.mapNotNull { track ->
+                        preparedReferenceActivity(track, referenceActivityCache)?.let {
+                            AutoSyncReferenceConsistency.Reference(
+                                key = track.key,
+                                activity = it,
+                                cueCount = track.cues.size,
+                            )
+                        }
+                    },
+                    cancellationCheck = { consistencyContext.ensureActive() },
+                )
+            }
+            if (outliers.isNotEmpty()) {
+                referenceTracks = referenceTracks.filterNot { it.key in outliers }
+            }
+        }
+        return PreparedReferences(referenceTracks, forcedFallbackTracks, referenceActivityCache)
+    }
 
     /** Records a verified applied timeline in the content-validated reuse cache. */
     internal fun recordAppliedTimeline(
@@ -488,39 +592,9 @@ internal object AutomaticSubtitleSync {
                 return@supervisorScope null
             }
 
-            var referenceTracks: List<ReferenceTrack> = emptyList()
-            var forcedFallbackTracks: List<ReferenceTrack> = emptyList()
-
-            if (indexedTimeline != null) {
-                val profiles = indexedTimeline.tracks.map(::buildReferenceProfile)
-                fun toTracks(list: List<ReferenceProfile>): List<ReferenceTrack> =
-                    orderReferenceProfiles(list).map { it.track.copy(cues = it.track.cues.toList()) }
-
-                val preferred = profiles.filter {
-                    it.fullDialogue && it.cueCount >= MIN_FULL_DIALOGUE_CUES && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
-                }
-                val lowDensity = profiles.filter {
-                    it.lowDensityDialogueCandidate && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
-                }
-                val sparse = profiles.filter {
-                    (it.forcedCandidate || it.unflaggedSparseCandidate) && it.spanMs >= MIN_INDEXED_REFERENCE_SPAN_MS
-                }.distinctBy { it.track.key }
-
-                when {
-                    preferred.isNotEmpty() -> {
-                        referenceTracks = toTracks(preferred)
-                        forcedFallbackTracks = toTracks(sparse)
-                    }
-                    lowDensity.isNotEmpty() -> {
-                        val keys = lowDensity.mapTo(hashSetOf()) { it.track.key }
-                        referenceTracks = toTracks(lowDensity)
-                        forcedFallbackTracks = toTracks(sparse.filterNot { it.track.key in keys })
-                    }
-                    else -> {
-                        referenceTracks = toTracks(sparse)
-                    }
-                }
-            }
+            val indexed = indexedTimeline?.takeIf { it.tracks.isNotEmpty() }?.references?.get()
+            var referenceTracks = indexed?.primary.orEmpty()
+            var forcedFallbackTracks = indexed?.forcedFallback.orEmpty()
 
             if (referenceTracks.isEmpty() && allowLiveReference) {
                 val useSparseLiveReference =
@@ -557,39 +631,11 @@ internal object AutomaticSubtitleSync {
             }
 
             onReferenceReady()
-            // Collapse exact timing copies once, before preparing bitsets or
-            // scanning offsets for each external subtitle.
-            if (referenceTracks.size > 1 || forcedFallbackTracks.size > 1) {
-                val unique = withContext(autoSyncDispatcher) {
-                    distinctReferenceTracks(referenceTracks) to distinctReferenceTracks(forcedFallbackTracks)
-                }
-                referenceTracks = unique.first
-                forcedFallbackTracks = unique.second
-            }
-
-            val referenceActivityCache =
-                mutableMapOf<String, AutoSyncTimelineRetimer.PreparedActivity?>()
-
-            if (referenceTracks.size >= 3) {
-                val consistencyContext = currentCoroutineContext()
-                val outliers = withContext(autoSyncDispatcher) {
-                    AutoSyncReferenceConsistency.findOutliers(
-                        references = referenceTracks.mapNotNull { track ->
-                            preparedReferenceActivity(track, referenceActivityCache)?.let {
-                                AutoSyncReferenceConsistency.Reference(
-                                    key = track.key,
-                                    activity = it,
-                                    cueCount = track.cues.size,
-                                )
-                            }
-                        },
-                        cancellationCheck = { consistencyContext.ensureActive() },
-                    )
-                }
-                if (outliers.isNotEmpty()) {
-                    referenceTracks = referenceTracks.filterNot { it.key in outliers }
-                }
-            }
+            val prepared = indexed?.takeIf { it.primary.isNotEmpty() }
+                ?: prepareReferences(referenceTracks, forcedFallbackTracks)
+            referenceTracks = prepared.primary
+            forcedFallbackTracks = prepared.forcedFallback
+            val referenceActivityCache = prepared.activities
 
             // The Nuvio-selected subtitle is usually automatic, so treat it as one timing
             // candidate rather than giving it expensive V2 priority. Consume any completion
